@@ -1,0 +1,31 @@
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# OS & Editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Large local market databases & runtime state (NEVER push to GitHub!)
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+data/
+state/
+engine_v52/data/
+
+# Personal accounts, holdings, trade journals & daily generated plans
+live_account.json
+trade_journal.csv
+next_day_plan.json
+intraday_context.json
+*.env
+.env*

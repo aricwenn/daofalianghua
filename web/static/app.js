@@ -14,6 +14,11 @@ const STATE = {
   monitorRunning: false,
   monitorTickTimer: null,
   monitorSectorTimer: null,
+  monitorMinuteTimer: null,
+  tickInFlight: false,
+  radarInFlight: false,
+  minuteInFlight: false,
+  prevPrices: {},
   waterHistory: [],
   lastTickData: null,
   minuteCode: '',
@@ -775,34 +780,49 @@ function toggleLiveMonitor() {
 
 function startLiveMonitor() {
   STATE.monitorRunning = true;
-  const sec = parseInt(document.getElementById('mon-interval')?.value || '10', 10);
+  const sec = parseInt(document.getElementById('mon-interval')?.value || '2', 10);
   const btn = document.getElementById('btn-toggle-monitor');
   btn.textContent = '⏸ 暫停實時監控';
   btn.className = 'btn btn-danger';
   const pill = document.getElementById('mon-status-pill');
-  pill.textContent = `● LIVE 每 ${sec} 秒刷新`;
+  pill.textContent = `● LIVE 極速 ${sec} 秒/跳`;
   pill.className = 'pill-tag buy';
   document.getElementById('badge-monitor-live')?.classList.remove('hidden');
 
-  triggerFastTick(true);
+  clearTimeout(STATE.monitorTickTimer);
+  clearInterval(STATE.monitorSectorTimer);
+  clearInterval(STATE.monitorMinuteTimer);
+
+  // Recursive self-paced tick loop (never piles up requests even at 1s!)
+  const scheduleNextTick = () => {
+    if (!STATE.monitorRunning) return;
+    STATE.monitorTickTimer = setTimeout(async () => {
+      await triggerFastTick(true);
+      scheduleNextTick();
+    }, sec * 1000);
+  };
+  triggerFastTick(true).then(scheduleNextTick);
   triggerLiveRadar(true);
 
-  clearInterval(STATE.monitorTickTimer);
-  clearInterval(STATE.monitorSectorTimer);
-  STATE.monitorTickTimer = setInterval(() => triggerFastTick(true), sec * 1000);
-  STATE.monitorSectorTimer = setInterval(() => triggerLiveRadar(true), 60000);
-  showToast(`已啟動盤中實時監控（焦點每 ${sec} 秒 / 板塊每 60 秒）`);
+  STATE.monitorMinuteTimer = setInterval(() => {
+    if (STATE.monitorRunning && STATE.minuteCode) loadMinuteTape(STATE.minuteCode, true);
+  }, 5000);
+  STATE.monitorSectorTimer = setInterval(() => {
+    if (STATE.monitorRunning) triggerLiveRadar(true);
+  }, 15000);
+  showToast(`已啟動秒級實時監控（盤口 ${sec}s / 分時VWAP 5s / 全市場板塊 15s）`);
 }
 
 function stopLiveMonitor() {
   STATE.monitorRunning = false;
-  clearInterval(STATE.monitorTickTimer);
+  clearTimeout(STATE.monitorTickTimer);
   clearInterval(STATE.monitorSectorTimer);
+  clearInterval(STATE.monitorMinuteTimer);
   const btn = document.getElementById('btn-toggle-monitor');
   btn.textContent = '▶ 啟動實時監控';
   btn.className = 'btn btn-gold';
   const pill = document.getElementById('mon-status-pill');
-  pill.textContent = '已暫停（零流量消耗）';
+  pill.textContent = '已暫停';
   pill.className = 'pill-tag';
   document.getElementById('badge-monitor-live')?.classList.add('hidden');
   showToast('已暫停實時監控');
@@ -815,6 +835,8 @@ function onMonitorIntervalChange() {
 }
 
 async function triggerFastTick(silent = false) {
+  if (STATE.tickInFlight) return;
+  STATE.tickInFlight = true;
   try {
     const d = await apiPost('/api/monitor/tick', { account_mode: STATE.accountMode });
     STATE.lastTickData = d;
@@ -822,12 +844,12 @@ async function triggerFastTick(silent = false) {
     renderFastTick(d);
     if (!STATE.minuteCode && d.focus && d.focus.length) {
       loadMinuteTape(d.focus[0].code, true);
-    } else if (STATE.minuteCode && STATE.monitorRunning && STATE.waterHistory.length % 3 === 0) {
-      loadMinuteTape(STATE.minuteCode, true);
     }
-    if (!silent) showToast(`盤口心跳刷新 (${d.live_time} · 僅耗 ${d.wire_kb} KB)`);
+    if (!silent) showToast(`盤口刷新 (${d.live_time} · ${d.wire_kb} KB)`);
   } catch (e) {
     if (!silent) showToast('盤口刷新失敗：' + e.message, 4000);
+  } finally {
+    STATE.tickInFlight = false;
   }
 }
 
@@ -900,9 +922,15 @@ function renderFastTick(d) {
     alertBox.classList.add('hidden');
   }
 
-  // Focus live tape table
-  document.querySelector('#table-focus-tape tbody').innerHTML = (d.focus || []).map(r => `
-    <tr class="clickable ${r.code === STATE.minuteCode ? 'row-selected' : ''}" onclick="loadMinuteTape('${esc(r.code)}')">
+  // Focus live tape table with live up/down tick flash!
+  document.querySelector('#table-focus-tape tbody').innerHTML = (d.focus || []).map(r => {
+    const prevP = STATE.prevPrices[r.code];
+    let flashCls = '';
+    if (prevP != null && r.cur > prevP) flashCls = 'flash-up';
+    else if (prevP != null && r.cur < prevP) flashCls = 'flash-dn';
+    STATE.prevPrices[r.code] = r.cur;
+    return `
+    <tr class="clickable ${r.code === STATE.minuteCode ? 'row-selected' : ''} ${flashCls}" onclick="loadMinuteTape('${esc(r.code)}')">
       <td><b>${esc(r.name)}</b> <span class="muted">${esc(r.code)}</span><div class="muted">${esc(r.ind)}</div></td>
       <td>${r.roles.map(t => `<span class="pill-tag ${t.includes('獨龍') ? 'gold' : (t.includes('持倉') ? 'buy' : (t.includes('炸板') ? 'cyan' : ''))}" style="margin-right:3px;">${esc(t)}</span>`).join('')}</td>
       <td class="${retCls(r.ret)}"><b>${r.cur.toFixed(2)}</b></td>
@@ -912,10 +940,13 @@ function renderFastTick(d) {
       <td class="${r.outer_pct >= 55 ? 'up' : (r.outer_pct <= 45 ? 'dn' : '')}">${r.outer_pct}%</td>
       <td><span class="tape-pill ${r.tape_tone}">${esc(r.tape_state)}</span></td>
     </tr>
-  `).join('');
+  `;
+  }).join('');
 }
 
 async function loadMinuteTape(code, silent = false) {
+  if (STATE.minuteInFlight && silent) return;
+  STATE.minuteInFlight = true;
   STATE.minuteCode = code;
   if (STATE.lastTickData) renderFastTick(STATE.lastTickData);
   try {
@@ -938,6 +969,8 @@ async function loadMinuteTape(code, silent = false) {
     if (!silent) showToast(`已載入 ${m.name} 1 分鐘分時圖 (${m.wire_kb} KB)`);
   } catch (e) {
     if (!silent) showToast('分時圖載入失敗：' + e.message);
+  } finally {
+    STATE.minuteInFlight = false;
   }
 }
 
@@ -946,6 +979,8 @@ function refreshCurrentMinute() {
 }
 
 async function triggerLiveRadar(silent = false) {
+  if (STATE.radarInFlight) return;
+  STATE.radarInFlight = true;
   const btn = document.getElementById('btn-run-radar');
   btn.disabled = true;
   btn.textContent = '掃描板塊...';
@@ -957,6 +992,7 @@ async function triggerLiveRadar(silent = false) {
   } catch (e) {
     if (!silent) showToast('板塊掃描失敗：' + e.message, 4500);
   } finally {
+    STATE.radarInFlight = false;
     btn.disabled = false;
     btn.textContent = '掃全市場板塊 (~55 KB)';
   }

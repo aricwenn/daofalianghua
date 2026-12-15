@@ -694,23 +694,55 @@ def fetch_live_radar(acc):
     }
 
 
+_MEM_CACHE = {
+    "ind_map": None,
+    "ctx_mtime": 0.0,
+    "ctx": None,
+    "plan_mtime": 0.0,
+    "plan": None,
+}
+
+
+def _get_cached_ind_map():
+    if _MEM_CACHE["ind_map"] is None:
+        _MEM_CACHE["ind_map"] = radar.load_stock_ind_map()
+    return _MEM_CACHE["ind_map"]
+
+
+def _get_cached_ctx():
+    if not os.path.exists(INTRADAY_CONTEXT_PATH):
+        return None
+    mt = os.path.getmtime(INTRADAY_CONTEXT_PATH)
+    if _MEM_CACHE["ctx"] is None or mt != _MEM_CACHE["ctx_mtime"]:
+        try:
+            with open(INTRADAY_CONTEXT_PATH, "r", encoding="utf-8") as f:
+                _MEM_CACHE["ctx"] = json.load(f)
+                _MEM_CACHE["ctx_mtime"] = mt
+        except Exception:
+            return _MEM_CACHE["ctx"]
+    return _MEM_CACHE["ctx"]
+
+
+def _get_cached_plan():
+    if os.path.exists(NEXT_DAY_PLAN_PATH):
+        mt = os.path.getmtime(NEXT_DAY_PLAN_PATH)
+        if _MEM_CACHE["plan"] is None or mt != _MEM_CACHE["plan_mtime"]:
+            _MEM_CACHE["plan"] = load_next_day_plan(refresh_if_stale=False)
+            _MEM_CACHE["plan_mtime"] = mt
+        return _MEM_CACHE["plan"]
+    return load_next_day_plan(refresh_if_stale=False)
+
+
 def fetch_fast_monitor_tick(acc, watchlist=None):
     """
-    Ultra-lightweight real-time intraday heartbeat (~5-8 KB per tick, <0.2s!).
-    Queries indices + all yesterday ZTs + v5.2 candidates + echelon + risk anchors + holdings + watchlist
-    in ONE batched Tencent quote request so live 10s polling stays mobile-hotspot friendly.
+    Ultra-fast real-time intraday heartbeat (~100-150 ms per tick!).
+    Uses in-memory cached metadata + ONE batched Tencent quote call for 1-2s live streaming.
     """
     v52.WIRE_BYTES = 0
     watchlist = watchlist or []
-    plan = load_next_day_plan(refresh_if_stale=False)
-    ctx = None
-    if os.path.exists(INTRADAY_CONTEXT_PATH):
-        try:
-            with open(INTRADAY_CONTEXT_PATH, "r", encoding="utf-8") as f:
-                ctx = json.load(f)
-        except Exception:
-            ctx = None
-    ind_map = radar.load_stock_ind_map()
+    plan = _get_cached_plan()
+    ctx = _get_cached_ctx()
+    ind_map = _get_cached_ind_map()
 
     def to_sym(code):
         meta = ind_map.get(code)
@@ -936,11 +968,11 @@ def fetch_fast_monitor_tick(acc, watchlist=None):
 
 
 def fetch_minute_tape(code):
-    """Fetch real-time 1-minute intraday tape + VWAP curve (~4 KB) for any stock."""
+    """Fetch real-time 1-minute intraday tape + VWAP curve (~1-4 KB) for any stock."""
     radar.WIRE_TRACK["bytes"] = 0
     v52.WIRE_BYTES = 0
     c = str(code).strip()
-    ind_map = radar.load_stock_ind_map()
+    ind_map = _get_cached_ind_map()
     meta = ind_map.get(c, {})
     sym = meta.get("sym") or (("sh" if c.startswith(("6", "9")) else "sz") + c)
     qmap = v52.fetch_qt_batch([sym])

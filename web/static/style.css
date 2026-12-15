@@ -520,6 +520,10 @@ input:focus, textarea:focus, select:focus { outline: none; border-color: var(--c
 .tape-pill.dn { color: #5eead4; background: rgba(31,194,129,0.08); }
 .tape-pill.flat { color: var(--muted); background: var(--surface-2); }
 .row-selected { background: rgba(56,189,248,0.12) !important; }
+@keyframes flashUp { 0% { background: rgba(242,85,90,0.34); } 100% { background: transparent; } }
+@keyframes flashDn { 0% { background: rgba(31,194,129,0.34); } 100% { background: transparent; } }
+.flash-up { animation: flashUp 0.65s ease-out; }
+.flash-dn { animation: flashDn 0.65s ease-out; }
 .dragon-row {
   padding: 10px 12px;
   background: var(--surface-2);

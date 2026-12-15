@@ -323,14 +323,15 @@
             <h3>盤中實時監控中心（實時水溫 × 焦點封單 × 1分鐘分時均價線 VWAP × 板塊此消彼長）</h3>
             <span class="pill-tag" id="mon-status-pill">待機中</span>
           </div>
-          <span class="muted">分層省流量架構：焦點與昨漲停心跳每次僅 ~6 KB（10秒一跳全天約 8 MB），板塊全掃每 60 秒 ~55 KB；嚴禁盲目盤中追板。</span>
+          <span class="muted">秒級極速引擎（A 股交易所快照約每 3 秒推一幀）：焦點盤口與水溫 1–2 秒刷新、1分鐘分時每 5 秒同步、全市場板塊每 15 秒刷新。</span>
         </div>
         <div class="radar-controls">
           <select id="mon-interval" style="width:auto;" onchange="onMonitorIntervalChange()">
+            <option value="1">1 秒 / 跳 (極速)</option>
+            <option value="2" selected>2 秒 / 跳 (推薦實時)</option>
+            <option value="3">3 秒 / 跳</option>
             <option value="5">5 秒 / 跳</option>
-            <option value="10" selected>10 秒 / 跳 (推薦)</option>
-            <option value="15">15 秒 / 跳</option>
-            <option value="30">30 秒 / 跳</option>
+            <option value="10">10 秒 / 跳</option>
           </select>
           <label class="toggle-label">
             <input type="checkbox" id="chk-sound-alert" checked />

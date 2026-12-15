@@ -11,6 +11,14 @@ const STATE = {
   currentCode: '000001',
   klineHoverIdx: -1,
   radarTimer: null,
+  monitorRunning: false,
+  monitorTickTimer: null,
+  monitorSectorTimer: null,
+  waterHistory: [],
+  lastTickData: null,
+  minuteCode: '',
+  minuteData: null,
+  seenAlertKeys: new Set(),
   curveView: 'bench', // 'bench' | 'live'
   searchTimer: null,
 };
@@ -123,6 +131,8 @@ function switchTab(tab) {
     setTimeout(() => drawEmotionChart(), 30);
   } else if (tab === 'kline') {
     loadStockKline(STATE.currentCode || '000001');
+  } else if (tab === 'radar') {
+    setTimeout(() => { drawWaterTempChart(); drawMinuteChart(); }, 30);
   } else if (tab === 'ledger') {
     renderLedgerTab();
     setTimeout(() => drawEquityChart(), 30);
@@ -147,6 +157,7 @@ async function initPlatform() {
   window.addEventListener('resize', () => {
     if (STATE.activeTab === 'eod') drawEmotionChart();
     if (STATE.activeTab === 'kline') drawKlineChart();
+    if (STATE.activeTab === 'radar') { drawWaterTempChart(); drawMinuteChart(); }
     if (STATE.activeTab === 'ledger') drawEquityChart();
   });
 
@@ -732,78 +743,229 @@ async function deleteWatchlistCurrent() {
   }
 }
 
-// ---------------- TAB 4: LIVE INTRADAY RADAR ----------------
+// ---------------- TAB 4: REAL-TIME INTRADAY MONITOR CENTER ----------------
 
-async function triggerLiveRadar() {
-  const btn = document.getElementById('btn-run-radar');
-  btn.disabled = true;
-  btn.textContent = '掃描中...';
+function playAlertBeep() {
+  if (!document.getElementById('chk-sound-alert')?.checked) return;
   try {
-    const d = await apiPost('/api/radar/live', { account_mode: STATE.accountMode });
-    updateWireKb(d.session_wire_kb);
-    renderRadar(d);
-    showToast(`盤中雷達刷新完成 (${d.live_date} ${d.live_time}，耗 ${d.wire_kb} KB)`);
-  } catch (e) {
-    showToast('盤中雷達失敗：' + e.message, 5000);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = '立即掃描盤面 (~55 KB)';
-  }
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(880, ctx.currentTime);
+    osc.frequency.setValueAtTime(1174, ctx.currentTime + 0.12);
+    gain.gain.setValueAtTime(0.08, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.36);
+  } catch (_) {}
 }
 
-function toggleAutoRadar(enabled) {
-  clearInterval(STATE.radarTimer);
-  if (enabled) {
-    triggerLiveRadar();
-    STATE.radarTimer = setInterval(() => {
-      if (STATE.activeTab === 'radar') triggerLiveRadar();
-    }, 60000);
-    showToast('已開啟 60 秒自動刷新（僅在盤中雷達頁運行）');
+function toggleLiveMonitor() {
+  if (STATE.monitorRunning) {
+    stopLiveMonitor();
   } else {
-    showToast('已關閉自動刷新');
+    startLiveMonitor();
   }
 }
 
-function renderRadar(d) {
-  document.getElementById('radar-empty').classList.add('hidden');
-  document.getElementById('radar-content').classList.remove('hidden');
+function startLiveMonitor() {
+  STATE.monitorRunning = true;
+  const sec = parseInt(document.getElementById('mon-interval')?.value || '10', 10);
+  const btn = document.getElementById('btn-toggle-monitor');
+  btn.textContent = '⏸ 暫停實時監控';
+  btn.className = 'btn btn-danger';
+  const pill = document.getElementById('mon-status-pill');
+  pill.textContent = `● LIVE 每 ${sec} 秒刷新`;
+  pill.className = 'pill-tag buy';
+  document.getElementById('badge-monitor-live')?.classList.remove('hidden');
+
+  triggerFastTick(true);
+  triggerLiveRadar(true);
+
+  clearInterval(STATE.monitorTickTimer);
+  clearInterval(STATE.monitorSectorTimer);
+  STATE.monitorTickTimer = setInterval(() => triggerFastTick(true), sec * 1000);
+  STATE.monitorSectorTimer = setInterval(() => triggerLiveRadar(true), 60000);
+  showToast(`已啟動盤中實時監控（焦點每 ${sec} 秒 / 板塊每 60 秒）`);
+}
+
+function stopLiveMonitor() {
+  STATE.monitorRunning = false;
+  clearInterval(STATE.monitorTickTimer);
+  clearInterval(STATE.monitorSectorTimer);
+  const btn = document.getElementById('btn-toggle-monitor');
+  btn.textContent = '▶ 啟動實時監控';
+  btn.className = 'btn btn-gold';
+  const pill = document.getElementById('mon-status-pill');
+  pill.textContent = '已暫停（零流量消耗）';
+  pill.className = 'pill-tag';
+  document.getElementById('badge-monitor-live')?.classList.add('hidden');
+  showToast('已暫停實時監控');
+}
+
+function onMonitorIntervalChange() {
+  if (STATE.monitorRunning) {
+    startLiveMonitor();
+  }
+}
+
+async function triggerFastTick(silent = false) {
+  try {
+    const d = await apiPost('/api/monitor/tick', { account_mode: STATE.accountMode });
+    STATE.lastTickData = d;
+    updateWireKb(d.session_wire_kb);
+    renderFastTick(d);
+    if (!STATE.minuteCode && d.focus && d.focus.length) {
+      loadMinuteTape(d.focus[0].code, true);
+    } else if (STATE.minuteCode && STATE.monitorRunning && STATE.waterHistory.length % 3 === 0) {
+      loadMinuteTape(STATE.minuteCode, true);
+    }
+    if (!silent) showToast(`盤口心跳刷新 (${d.live_time} · 僅耗 ${d.wire_kb} KB)`);
+  } catch (e) {
+    if (!silent) showToast('盤口刷新失敗：' + e.message, 4000);
+  }
+}
+
+function renderFastTick(d) {
+  const wt = d.water_temp;
+  const vol = d.volume;
+  document.getElementById('mon-tick-time').textContent = `最新 ${d.live_date} ${d.live_time}（本次 ${d.wire_kb} KB）`;
+  const badge = document.getElementById('mon-temp-badge');
+  badge.textContent = `水溫 ${wt.score} 分 · ${wt.label}`;
+  badge.className = `temp-score-badge ${wt.tone}`;
 
   const idxHtml = d.indices.map(x => `
     <div class="kpi-card">
-      <div class="kpi-label">${esc(x.label)} (${esc(d.live_time)})</div>
+      <div class="kpi-label">${esc(x.label)}</div>
       <div class="kpi-val ${retCls(x.ret)}">${Number(x.close || 0).toFixed(2)}</div>
       <div class="kpi-sub ${retCls(x.ret)}">${fmtPct(x.ret)}</div>
     </div>
   `).join('');
 
-  const em = d.emotion;
-  const vol = d.volume;
-  document.getElementById('radar-kpi-grid').innerHTML = idxHtml + `
+  document.getElementById('mon-kpi-grid').innerHTML = idxHtml + `
     <div class="kpi-card">
-      <div class="kpi-label">預估全日量能 · ${esc(vol.regime)}</div>
+      <div class="kpi-label">預估全日量 · ${esc(vol.regime)}</div>
       <div class="kpi-val">${(vol.est_full_amt / 1e8).toFixed(0)}億</div>
       <div class="kpi-sub ${retCls(vol.vol_chg_pct)}">較昨 ${fmtPct(vol.vol_chg_pct, 1)}</div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-label">92科比昨日漲停即時回饋</div>
-      <div class="kpi-val ${retCls(em.yest_zt_avg)}">${fmtPct(em.yest_zt_avg)}</div>
-      <div class="kpi-sub">紅盤率 ${em.yest_zt_red_pct}% · 晉級 ${em.zt_prom} · 核按鈕 ${em.zt_nukes}</div>
+      <div class="kpi-label">昨漲停實時均幅 (${wt.sample_cnt}隻)</div>
+      <div class="kpi-val ${retCls(wt.yest_zt_avg)}">${fmtPct(wt.yest_zt_avg)}</div>
+      <div class="kpi-sub">紅盤率 <b>${wt.yest_zt_red_pct}%</b></div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-label">去水份廣度 / 最高空間</div>
-      <div class="kpi-val"><span class="up">${em.live_zt_cnt}</span> / <span class="dn">${em.live_dt_cnt}</span></div>
-      <div class="kpi-sub">最高 <b class="gold-txt">${em.max_b_live}B</b>${em.storm_watch ? ' · <b class="up">熔斷預警!</b>' : ''}</div>
+      <div class="kpi-label">昨漲停晉級 / 炸板 / 核按鈕</div>
+      <div class="kpi-val"><span class="up">${wt.zt_prom}</span> / <span class="gold-txt">${wt.zt_zha_today}</span> / <span class="dn">${wt.zt_nukes}</span></div>
+      <div class="kpi-sub">連板晉級 · 今日炸板 · 深水≤-7%</div>
     </div>
   `;
 
+  // Push to real-time water-temp history curve (cap 240 points)
+  const lastH = STATE.waterHistory[STATE.waterHistory.length - 1];
+  const tLabel = (d.live_time || '').slice(0, 5) || '--:--';
+  if (!lastH || lastH.fullTime !== d.live_time) {
+    STATE.waterHistory.push({
+      time: tLabel,
+      fullTime: d.live_time,
+      avg: wt.yest_zt_avg,
+      red: wt.yest_zt_red_pct,
+      score: wt.score,
+    });
+    if (STATE.waterHistory.length > 240) STATE.waterHistory.shift();
+  }
+  document.getElementById('mon-tick-cnt').textContent = `${STATE.waterHistory.length} 跳`;
+  drawWaterTempChart();
+
+  // Alerts with sound trigger on new alert
   const alertBox = document.getElementById('radar-alerts-box');
   if (d.alerts && d.alerts.length) {
     alertBox.classList.remove('hidden');
-    alertBox.innerHTML = `<h3 class="up" style="margin-bottom:8px;">⚠ 實時持倉風控警報</h3>` +
+    alertBox.innerHTML = `<h3 class="up" style="margin-bottom:8px;">⚠ 實時盤中警報（持倉 / 自選價位觸發）</h3>` +
       d.alerts.map(a => `<div class="reason-box blocked" style="margin-bottom:6px;">[${esc(a.prio)}] <b>${esc(a.code)} ${esc(a.name)}</b>：${esc(a.msg)}</div>`).join('');
+    let hasNew = false;
+    d.alerts.forEach(a => {
+      const k = `${a.code}:${a.prio}:${a.msg.slice(0, 12)}`;
+      if (!STATE.seenAlertKeys.has(k)) {
+        STATE.seenAlertKeys.add(k);
+        hasNew = true;
+      }
+    });
+    if (hasNew) playAlertBeep();
   } else {
     alertBox.classList.add('hidden');
   }
+
+  // Focus live tape table
+  document.querySelector('#table-focus-tape tbody').innerHTML = (d.focus || []).map(r => `
+    <tr class="clickable ${r.code === STATE.minuteCode ? 'row-selected' : ''}" onclick="loadMinuteTape('${esc(r.code)}')">
+      <td><b>${esc(r.name)}</b> <span class="muted">${esc(r.code)}</span><div class="muted">${esc(r.ind)}</div></td>
+      <td>${r.roles.map(t => `<span class="pill-tag ${t.includes('獨龍') ? 'gold' : (t.includes('持倉') ? 'buy' : (t.includes('炸板') ? 'cyan' : ''))}" style="margin-right:3px;">${esc(t)}</span>`).join('')}</td>
+      <td class="${retCls(r.ret)}"><b>${r.cur.toFixed(2)}</b></td>
+      <td class="${retCls(r.ret)}"><b>${fmtPct(r.ret)}</b></td>
+      <td class="${retCls(r.oret)}">${fmtPct(r.oret)}</td>
+      <td>${fmtAmt(r.amt)} <span class="muted">${r.turn}%</span></td>
+      <td class="${r.outer_pct >= 55 ? 'up' : (r.outer_pct <= 45 ? 'dn' : '')}">${r.outer_pct}%</td>
+      <td><span class="tape-pill ${r.tape_tone}">${esc(r.tape_state)}</span></td>
+    </tr>
+  `).join('');
+}
+
+async function loadMinuteTape(code, silent = false) {
+  STATE.minuteCode = code;
+  if (STATE.lastTickData) renderFastTick(STATE.lastTickData);
+  try {
+    const m = await apiGet('/api/monitor/minute?code=' + encodeURIComponent(code));
+    STATE.minuteData = m;
+    updateWireKb(m.session_wire_kb);
+    document.getElementById('min-chart-title').innerHTML =
+      `${esc(m.name)} <span class="muted" style="font-family:var(--mono);">${esc(m.code)}</span> <span class="${retCls(m.cur - m.pc)}">${m.cur.toFixed(2)} (${m.pc > 0 ? fmtPct((m.cur / m.pc - 1) * 100) : '0%'})</span>`;
+    document.getElementById('min-chart-sub').textContent =
+      `${m.date} ${m.time} ｜ 均價 VWAP ${m.vwap.toFixed(2)} ｜ 成交 ${fmtAmt(m.amt)} ｜ 換手 ${m.turn}%`;
+
+    const badges = [];
+    badges.push(`<span class="chip ${m.above_vwap ? 'up' : 'dn'}">${m.above_vwap ? '★ 站穩分時均價線 (承接強)' : '⚠ 跌破分時均價線 (偏弱派發)'}</span>`);
+    if (m.straight_line) badges.push('<span class="chip gold-txt">⚠ 偵測到「直線偷襲拉升」(一瞬流光濾網警示)</span>');
+    if (m.cur >= m.zt_p - 0.001) badges.push(`<span class="chip up">★ 封死漲停 · 買一封單 ${fmtAmt(m.seal_amt)}</span>`);
+    badges.push(`<button class="link-btn" onclick="jumpToKline('${esc(m.code)}')">查看日K線結構 →</button>`);
+    document.getElementById('min-chart-badges').innerHTML = badges.join('');
+
+    drawMinuteChart();
+    if (!silent) showToast(`已載入 ${m.name} 1 分鐘分時圖 (${m.wire_kb} KB)`);
+  } catch (e) {
+    if (!silent) showToast('分時圖載入失敗：' + e.message);
+  }
+}
+
+function refreshCurrentMinute() {
+  if (STATE.minuteCode) loadMinuteTape(STATE.minuteCode, false);
+}
+
+async function triggerLiveRadar(silent = false) {
+  const btn = document.getElementById('btn-run-radar');
+  btn.disabled = true;
+  btn.textContent = '掃描板塊...';
+  try {
+    const d = await apiPost('/api/radar/live', { account_mode: STATE.accountMode });
+    updateWireKb(d.session_wire_kb);
+    renderRadar(d);
+    if (!silent) showToast(`全市場板塊掃描完成 (${d.live_date} ${d.live_time}，耗 ${d.wire_kb} KB)`);
+  } catch (e) {
+    if (!silent) showToast('板塊掃描失敗：' + e.message, 4500);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '掃全市場板塊 (~55 KB)';
+  }
+}
+
+function renderRadar(d) {
+  document.getElementById('radar-content').classList.remove('hidden');
+  const tsEl = document.getElementById('radar-sector-ts');
+  if (tsEl) tsEl.textContent = `更新：${d.live_date} ${d.live_time} ｜ 漲停 ${d.emotion.live_zt_cnt} / 跌停 ${d.emotion.live_dt_cnt}`;
 
   document.getElementById('radar-up-boards').innerHTML = `
     <div class="side-section-title" style="margin-top:0;">領漲行業</div>
@@ -817,7 +979,7 @@ function renderRadar(d) {
     <div class="chip-row">${d.boards.hy_dn.map(b => `<span class="chip"><b>${esc(b.name)}</b> <span class="dn">${fmtPct(b.ret)}</span></span>`).join('')}</div>
     <div class="side-section-title">老主線容量中軍失血</div>
     ${d.bleeding_midcaps.length ? d.bleeding_midcaps.map(m => `
-      <div class="side-item" style="margin-bottom:6px;" onclick="jumpToKline('${esc(m.code)}')">
+      <div class="side-item" style="margin-bottom:6px;" onclick="loadMinuteTape('${esc(m.code)}')">
         <span><b>${esc(m.name)}</b> <span class="muted">${esc(m.code)} [${esc(m.ind)}]</span></span>
         <span class="dn" style="font-family:var(--mono);">${fmtPct(m.live_ret)} / ${fmtAmt(m.live_amt)}</span>
       </div>
@@ -827,13 +989,171 @@ function renderRadar(d) {
   document.getElementById('radar-dragons').innerHTML = d.sector_dragons.map(s => `
     <div class="dragon-row">
       <span class="pill-tag gold">${esc(s.ind)} (${s.zt_cnt}漲停)</span>
-      <span class="stock-chip" onclick="jumpToKline('${esc(s.space_dragon.code)}')">
+      <span class="stock-chip" onclick="loadMinuteTape('${esc(s.space_dragon.code)}')">
         空間龍：<b>${esc(s.space_dragon.name)}</b> ${s.space_dragon.streak}B / ${fmtAmt(s.space_dragon.amt)}
       </span>
-      ${s.relay_dragon ? `<span class="stock-chip" onclick="jumpToKline('${esc(s.relay_dragon.code)}')">換手龍：<b>${esc(s.relay_dragon.name)}</b> ${s.relay_dragon.streak}B / ${s.relay_dragon.turn}%</span>` : ''}
-      ${s.midcap_anchor ? `<span class="stock-chip" onclick="jumpToKline('${esc(s.midcap_anchor.code)}')">中軍：<b>${esc(s.midcap_anchor.name)}</b> <span class="${retCls(s.midcap_anchor.live_ret)}">${fmtPct(s.midcap_anchor.live_ret, 1)}</span> / ${fmtAmt(s.midcap_anchor.live_amt)}</span>` : ''}
+      ${s.relay_dragon ? `<span class="stock-chip" onclick="loadMinuteTape('${esc(s.relay_dragon.code)}')">換手龍：<b>${esc(s.relay_dragon.name)}</b> ${s.relay_dragon.streak}B / ${s.relay_dragon.turn}%</span>` : ''}
+      ${s.midcap_anchor ? `<span class="stock-chip" onclick="loadMinuteTape('${esc(s.midcap_anchor.code)}')">中軍：<b>${esc(s.midcap_anchor.name)}</b> <span class="${retCls(s.midcap_anchor.live_ret)}">${fmtPct(s.midcap_anchor.live_ret, 1)}</span> / ${fmtAmt(s.midcap_anchor.live_amt)}</span>` : ''}
     </div>
   `).join('') || '<div class="muted">目前無成規模漲停板塊</div>';
+}
+
+function drawWaterTempChart() {
+  const c = setupCanvas('water-temp-canvas', 175);
+  if (!c) return;
+  const { ctx, w, h } = c;
+  ctx.fillStyle = '#0c121e';
+  ctx.fillRect(0, 0, w, h);
+
+  const pts = STATE.waterHistory;
+  if (!pts.length) {
+    ctx.fillStyle = '#8b9bb8';
+    ctx.font = '12px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('啟動實時監控後，自動繪製今日昨漲停均幅與紅盤率動態曲線', w / 2, h / 2);
+    return;
+  }
+  const pad = { l: 38, r: 38, t: 16, b: 22 };
+  const pw = w - pad.l - pad.r;
+  const ph = h - pad.t - pad.b;
+  const minA = Math.min(-2, ...pts.map(p => p.avg)) - 0.5;
+  const maxA = Math.max(4, ...pts.map(p => p.avg)) + 0.5;
+  const yA = v => pad.t + ph * (1 - (v - minA) / (maxA - minA));
+  const yR = v => pad.t + ph * (1 - v / 100);
+  const xI = i => pts.length === 1 ? pad.l + pw / 2 : pad.l + (pw * i) / (pts.length - 1);
+
+  // Zero line
+  const y0 = yA(0);
+  ctx.strokeStyle = 'rgba(139,155,184,0.22)';
+  ctx.setLineDash([3, 3]);
+  ctx.beginPath(); ctx.moveTo(pad.l, y0); ctx.lineTo(w - pad.r, y0); ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Red ratio line (cyan)
+  ctx.strokeStyle = 'rgba(56,189,248,0.85)';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  pts.forEach((p, i) => { const x = xI(i), y = yR(p.red); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+  ctx.stroke();
+
+  // Avg return line (gold)
+  ctx.strokeStyle = '#f5a623';
+  ctx.lineWidth = 2.1;
+  ctx.beginPath();
+  pts.forEach((p, i) => { const x = xI(i), y = yA(p.avg); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+  ctx.stroke();
+
+  if (pts.length <= 25) {
+    pts.forEach((p, i) => {
+      ctx.fillStyle = '#f5a623';
+      ctx.beginPath(); ctx.arc(xI(i), yA(p.avg), 2.8, 0, Math.PI * 2); ctx.fill();
+    });
+  }
+
+  ctx.font = '10px monospace';
+  ctx.textAlign = 'right'; ctx.fillStyle = '#f5a623';
+  ctx.fillText(`+${maxA.toFixed(1)}%`, pad.l - 4, pad.t + 8);
+  ctx.fillText(`${minA.toFixed(1)}%`, pad.l - 4, pad.t + ph);
+  ctx.textAlign = 'left'; ctx.fillStyle = '#38bdf8';
+  ctx.fillText('100%', w - pad.r + 4, pad.t + 8);
+  ctx.fillText('0%', w - pad.r + 4, pad.t + ph);
+  ctx.fillStyle = '#8b9bb8';
+  ctx.textAlign = 'left'; ctx.fillText(pts[0].time, pad.l, h - 6);
+  ctx.textAlign = 'right'; ctx.fillText(pts[pts.length - 1].time, w - pad.r, h - 6);
+}
+
+function drawMinuteChart() {
+  const c = setupCanvas('minute-canvas', 260);
+  if (!c) return;
+  const { ctx, w, h } = c;
+  ctx.fillStyle = '#0c121e';
+  ctx.fillRect(0, 0, w, h);
+
+  const m = STATE.minuteData;
+  if (!m || !m.points || !m.points.length) {
+    ctx.fillStyle = '#8b9bb8';
+    ctx.font = '12px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('點擊左側焦點股票，顯示實時 1 分鐘走勢與黃色分時均價線 (VWAP)', w / 2, h / 2);
+    return;
+  }
+
+  const pts = m.points;
+  const pc = m.pc || pts[0].price;
+  const pad = { l: 10, r: 56, t: 16, b: 22 };
+  const priceH = 172;
+  const volTop = pad.t + priceH + 10;
+  const volH = h - volTop - pad.b;
+  const pw = w - pad.l - pad.r;
+
+  const prices = pts.flatMap(p => [p.price, p.vwap]).concat([pc]);
+  const maxDev = Math.max(pc * 0.015, ...prices.map(p => Math.abs(p - pc)));
+  const maxP = pc + maxDev * 1.12;
+  const minP = pc - maxDev * 1.12;
+  const yP = p => pad.t + priceH * (1 - (p - minP) / (maxP - minP));
+  const maxV = Math.max(1, ...pts.map(p => p.vol));
+  const yV = v => volTop + volH * (1 - v / maxV);
+  const totalSlots = Math.max(240, pts.length);
+  const xI = i => pad.l + (pw * i) / (totalSlots - 1);
+
+  // Horizontal grid + prev close line
+  ctx.strokeStyle = 'rgba(139,155,184,0.12)';
+  [0, 0.25, 0.5, 0.75, 1].forEach(f => {
+    const y = pad.t + priceH * f;
+    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(w - pad.r, y); ctx.stroke();
+  });
+
+  const yPc = yP(pc);
+  ctx.save();
+  ctx.setLineDash([4, 4]);
+  ctx.strokeStyle = 'rgba(139,155,184,0.6)';
+  ctx.beginPath(); ctx.moveTo(pad.l, yPc); ctx.lineTo(w - pad.r, yPc); ctx.stroke();
+  ctx.restore();
+
+  // ZT reference line if within range
+  if (m.zt_p <= maxP && m.zt_p >= minP) {
+    const yZt = yP(m.zt_p);
+    ctx.strokeStyle = 'rgba(242,85,90,0.5)';
+    ctx.beginPath(); ctx.moveTo(pad.l, yZt); ctx.lineTo(w - pad.r, yZt); ctx.stroke();
+  }
+
+  // Volume bars
+  const bw = Math.max(1.2, pw / totalSlots * 0.75);
+  pts.forEach((p, i) => {
+    const prev = i > 0 ? pts[i - 1].price : pc;
+    ctx.fillStyle = p.price >= prev ? 'rgba(242,85,90,0.55)' : 'rgba(31,194,129,0.55)';
+    ctx.fillRect(xI(i), yV(p.vol), bw, volTop + volH - yV(p.vol));
+  });
+
+  // Yellow VWAP line
+  ctx.strokeStyle = '#f5a623';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  pts.forEach((p, i) => { const x = xI(i), y = yP(p.vwap); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+  ctx.stroke();
+
+  // Real-time price line (cyan)
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 1.8;
+  ctx.beginPath();
+  pts.forEach((p, i) => { const x = xI(i), y = yP(p.price); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+  ctx.stroke();
+
+  // Right labels
+  ctx.font = '10px monospace';
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#f2555a';
+  ctx.fillText(maxP.toFixed(2), w - pad.r + 4, pad.t + 8);
+  ctx.fillStyle = '#8b9bb8';
+  ctx.fillText(pc.toFixed(2), w - pad.r + 4, yPc + 3);
+  ctx.fillStyle = '#1fc281';
+  ctx.fillText(minP.toFixed(2), w - pad.r + 4, pad.t + priceH);
+
+  // Time axis labels
+  ctx.fillStyle = '#8b9bb8';
+  ctx.textAlign = 'left'; ctx.fillText('09:30', pad.l, h - 6);
+  ctx.textAlign = 'center'; ctx.fillText('11:30/13:00', pad.l + pw / 2, h - 6);
+  ctx.textAlign = 'right'; ctx.fillText('15:00', w - pad.r, h - 6);
 }
 
 // ---------------- TAB 5: LEDGER & QUANT HEALTH ----------------

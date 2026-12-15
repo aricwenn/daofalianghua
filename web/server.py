@@ -180,6 +180,11 @@ class QuantHTTPHandler(BaseHTTPRequestHandler):
             elif path == "/api/search":
                 q = (qs.get("q") or [""])[0]
                 self._send_json({"ok": True, "data": dw.search_stocks(q, limit=15)})
+            elif path == "/api/monitor/minute":
+                code = (qs.get("code") or [""])[0].strip()
+                res = dw.fetch_minute_tape(code)
+                res["session_wire_kb"] = _add_session_kb(res["wire_kb"])
+                self._send_json({"ok": True, "data": res})
             elif path == "/api/health":
                 self._send_json({"ok": True, "status": "running", "port": SERVER_PORT})
             else:
@@ -254,6 +259,14 @@ class QuantHTTPHandler(BaseHTTPRequestHandler):
                 mode = body.get("account_mode", "manual")
                 acc = _get_adapter(mode).get_account()
                 res = dw.fetch_live_radar(acc)
+                res["session_wire_kb"] = _add_session_kb(res["wire_kb"])
+                self._send_json({"ok": True, "data": res})
+
+            elif path == "/api/monitor/tick":
+                mode = body.get("account_mode", "manual")
+                acc = _get_adapter(mode).get_account()
+                wl = state_store.list_watchlist()
+                res = dw.fetch_fast_monitor_tick(acc, watchlist=wl)
                 res["session_wire_kb"] = _add_session_kb(res["wire_kb"])
                 self._send_json({"ok": True, "data": res})
 

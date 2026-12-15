@@ -484,12 +484,42 @@ input:focus, textarea:focus, select:focus { outline: none; border-color: var(--c
 }
 .editor-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; }
 
-/* RADAR */
+/* RADAR & LIVE MONITOR */
 .radar-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-.radar-controls { display: flex; align-items: center; gap: 12px; }
+.radar-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .toggle-label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); cursor: pointer; }
 .empty-state { text-align: center; padding: 40px 20px; }
 .empty-title { font-size: 15px; font-weight: 700; margin-bottom: 6px; }
+.monitor-split { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); gap: 14px; }
+@media (max-width: 1120px) { .monitor-split { grid-template-columns: 1fr !important; } }
+.temp-score-badge {
+  font-family: var(--mono);
+  font-size: 14px;
+  font-weight: 800;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-hi);
+}
+.temp-score-badge.hot { background: var(--up-bg); border-color: var(--up); color: var(--up); }
+.temp-score-badge.warm { background: var(--gold-bg); border-color: var(--gold); color: var(--gold); }
+.temp-score-badge.neutral { background: var(--cyan-bg); border-color: var(--cyan); color: var(--cyan); }
+.temp-score-badge.cool, .temp-score-badge.cold { background: var(--dn-bg); border-color: var(--dn); color: var(--dn); }
+.tape-pill {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  font-family: var(--mono);
+}
+.tape-pill.zt { background: var(--up-bg); color: var(--up); border: 1px solid rgba(242,85,90,0.5); }
+.tape-pill.dt { background: var(--dn-bg); color: var(--dn); border: 1px solid rgba(31,194,129,0.5); }
+.tape-pill.warn { background: var(--gold-bg); color: var(--gold); border: 1px solid rgba(245,166,35,0.45); }
+.tape-pill.up { color: #ff8084; background: rgba(242,85,90,0.08); }
+.tape-pill.dn { color: #5eead4; background: rgba(31,194,129,0.08); }
+.tape-pill.flat { color: var(--muted); background: var(--surface-2); }
+.row-selected { background: rgba(56,189,248,0.12) !important; }
 .dragon-row {
   padding: 10px 12px;
   background: var(--surface-2);

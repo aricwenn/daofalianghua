@@ -692,3 +692,308 @@ def fetch_live_radar(acc):
         "holdings_live": holdings_live,
         "alerts": alerts,
     }
+
+
+def fetch_fast_monitor_tick(acc, watchlist=None):
+    """
+    Ultra-lightweight real-time intraday heartbeat (~5-8 KB per tick, <0.2s!).
+    Queries indices + all yesterday ZTs + v5.2 candidates + echelon + risk anchors + holdings + watchlist
+    in ONE batched Tencent quote request so live 10s polling stays mobile-hotspot friendly.
+    """
+    v52.WIRE_BYTES = 0
+    watchlist = watchlist or []
+    plan = load_next_day_plan(refresh_if_stale=False)
+    ctx = None
+    if os.path.exists(INTRADAY_CONTEXT_PATH):
+        try:
+            with open(INTRADAY_CONTEXT_PATH, "r", encoding="utf-8") as f:
+                ctx = json.load(f)
+        except Exception:
+            ctx = None
+    ind_map = radar.load_stock_ind_map()
+
+    def to_sym(code):
+        meta = ind_map.get(code)
+        if meta:
+            return meta["sym"]
+        return ("sh" if code.startswith(("6", "9")) else "sz") + code
+
+    sym_set = {"sh000001", "sz399001", "sz399006"}
+    focus_order = []
+    focus_tags = {}
+
+    def add_focus(code, role_tag, extra=None):
+        if code not in focus_tags:
+            focus_order.append(code)
+            focus_tags[code] = {"roles": [role_tag], "extra": extra or {}}
+        else:
+            if role_tag not in focus_tags[code]["roles"]:
+                focus_tags[code]["roles"].append(role_tag)
+            if extra:
+                focus_tags[code]["extra"].update(extra)
+        sym_set.add(to_sym(code))
+
+    for p in acc.get("positions", []):
+        add_focus(p["code"], "實盤持倉", {"buy_p": p["buy_p"], "shares": p["shares"]})
+    for c in plan.get("sole_cands", []):
+        add_focus(c["code"], f"獨龍 {c['streak']}B", {"trig_lo": c["trig_lo"], "trig_hi": c["trig_hi"]})
+    for c in plan.get("zha_cands", []):
+        add_focus(c["code"], f"炸板 {c['p2_streak']}B", {"trig_lo": c["trig_lo"], "trig_hi": c["trig_hi"]})
+    for e in plan.get("market", {}).get("echelon_3b", []):
+        add_focus(e["code"], f"高位梯隊 {e['streak']}B")
+    for rk in plan.get("market", {}).get("risk_nukes", [])[:4]:
+        add_focus(rk["code"], "老週期風險錨")
+    for w in watchlist:
+        add_focus(w["code"], w.get("tag") or "自選追蹤", {
+            "cost_price": w.get("cost_price", 0),
+            "res_price": w.get("res_price", 0),
+            "sup_price": w.get("sup_price", 0),
+        })
+
+    yest_zt = (ctx or {}).get("yest_zt") or []
+    for y in yest_zt:
+        sym_set.add(y["sym"])
+
+    syms = sorted(sym_set)
+    quotes = {}
+    for i in range(0, len(syms), 200):
+        quotes.update(v52.fetch_qt_batch(syms[i: i + 200]))
+
+    sh_q = quotes.get("sh000001") or {}
+    sz_q = quotes.get("sz399001") or {}
+    cyb_q = quotes.get("sz399006") or {}
+    live_date = sh_q.get("date", "")
+    live_time = sh_q.get("time", "")
+    asof = (ctx or {}).get("asof_date") or plan.get("asof_date", "")
+    is_live_new_day = bool(live_date and live_date > asof)
+
+    def idx_row(label, q):
+        pc = q.get("pc") or 0
+        cur = q.get("cur") or 0
+        ret = round((cur / pc - 1.0) * 100.0, 2) if pc > 0 else 0.0
+        return {"label": label, "close": round(cur, 2), "ret": ret}
+
+    cur_mkt_amt = sh_q.get("amt", 0.0) + sz_q.get("amt", 0.0)
+    est_full_amt = radar.estimate_full_day_turnover(cur_mkt_amt, live_time) if is_live_new_day else cur_mkt_amt
+    yest_amt = (ctx or {}).get("yest_total_amt") or cur_mkt_amt or 1.0
+    vol_chg_pct = round((est_full_amt / yest_amt - 1.0) * 100.0, 1) if yest_amt > 0 else 0.0
+
+    # Yesterday ZT live water-temperature telemetry
+    zt_rets, zt_red, zt_prom, zt_nukes, zt_zha_today = [], 0, 0, 0, 0
+    for y in yest_zt:
+        q = quotes.get(y["sym"])
+        if not q or q["pc"] <= 0 or q["cur"] <= 0:
+            continue
+        r = (q["cur"] / q["pc"] - 1.0) * 100.0
+        zt_rets.append(r)
+        if r > 0:
+            zt_red += 1
+        zt_p = q["zt_p"] if q["zt_p"] > 0 else v52.r2(q["pc"] * (1.20 if y["board"] == "chinext" else 1.10))
+        if q["cur"] >= zt_p - 0.001:
+            zt_prom += 1
+        elif q["high"] >= zt_p - 0.001:
+            zt_zha_today += 1
+        if r <= -7.0:
+            zt_nukes += 1
+
+    yest_zt_avg = round(sum(zt_rets) / len(zt_rets), 2) if zt_rets else 0.0
+    yest_zt_red_pct = round((zt_red / len(zt_rets) * 100.0), 1) if zt_rets else 0.0
+
+    # Composite real-time intraday water temperature score (0 - 100)
+    temp_score = 50.0 + yest_zt_avg * 6.5 + (yest_zt_red_pct - 50.0) * 0.45 + zt_prom * 1.4 - zt_nukes * 5.5 - zt_zha_today * 1.0
+    temp_score = max(0, min(100, round(temp_score)))
+    if temp_score >= 78:
+        temp_label, temp_tone = "滾燙主升 / 強合力", "hot"
+    elif temp_score >= 60:
+        temp_label, temp_tone = "溫和升溫 / 良性承接", "warm"
+    elif temp_score >= 42:
+        temp_label, temp_tone = "存量分化 / 結構博弈", "neutral"
+    elif temp_score >= 25:
+        temp_label, temp_tone = "偏冷分歧 / 謹防炸板", "cool"
+    else:
+        temp_label, temp_tone = "冰點退潮 / 管住手防核", "cold"
+
+    # Build real-time focus tape + alerts
+    focus_rows = []
+    alerts = []
+    for code in focus_order:
+        sym = to_sym(code)
+        q = quotes.get(sym)
+        if not q or q["pc"] <= 0:
+            continue
+        meta = ind_map.get(code, {})
+        pc = q["pc"]
+        cur = q["cur"]
+        op = q["open"] or cur
+        hi = q["high"] or cur
+        lo = q["low"] or cur
+        zt_p = q["zt_p"] if q["zt_p"] > 0 else v52.r2(pc * 1.10)
+        dt_p = q["dt_p"] if q["dt_p"] > 0 else v52.r2(pc * 0.90)
+        ret = round((cur / pc - 1.0) * 100.0, 2)
+        oret = round((op / pc - 1.0) * 100.0, 2)
+        hret = round((hi / pc - 1.0) * 100.0, 2)
+        lret = round((lo / pc - 1.0) * 100.0, 2)
+        is_zt = cur >= zt_p - 0.001
+        is_dt = cur <= dt_p + 0.001
+        was_zha = (hi >= zt_p - 0.001) and (not is_zt)
+        tot_io = (q.get("outer_vol", 0) + q.get("inner_vol", 0))
+        outer_pct = round(q.get("outer_vol", 0) / tot_io * 100.0, 1) if tot_io > 0 else 50.0
+
+        # Real-time intraday tape character
+        if is_zt:
+            tape_state, tape_tone = f"★ 封死漲停 (封單 {v52.fmt_amt(q.get('seal_amt', 0))})", "zt"
+        elif is_dt:
+            tape_state, tape_tone = f"!! 封死跌停 (封單 {v52.fmt_amt(q.get('dt_seal_amt', 0))})", "dt"
+        elif was_zha:
+            tape_state, tape_tone = "⚠ 盤中炸板分歧", "warn"
+        elif ret <= -6.0:
+            tape_state, tape_tone = "!! 深水核按鈕", "dt"
+        elif cur > op and ret >= 3.0:
+            tape_state, tape_tone = "↑ 開盤走強承接", "up"
+        elif cur < op and (hret - ret) >= 2.5:
+            tape_state, tape_tone = "↓ 衝高回落兌現", "dn"
+        elif ret >= 0:
+            tape_state, tape_tone = "→ 紅盤換手震盪", "flat"
+        else:
+            tape_state, tape_tone = "→ 綠盤水下整理", "dn"
+
+        info = focus_tags[code]
+        extra = info["extra"]
+        focus_rows.append({
+            "code": code,
+            "name": q["name"] or meta.get("name", code),
+            "ind": meta.get("ind", "未知"),
+            "roles": info["roles"],
+            "cur": round(cur, 2),
+            "open": round(op, 2),
+            "high": round(hi, 2),
+            "low": round(lo, 2),
+            "pc": round(pc, 2),
+            "zt_p": zt_p,
+            "dt_p": dt_p,
+            "ret": ret,
+            "oret": oret,
+            "hret": hret,
+            "lret": lret,
+            "amt": q["amt"],
+            "turn": round(q["turn"], 1),
+            "seal_amt": q.get("seal_amt", 0.0) if is_zt else 0.0,
+            "outer_pct": outer_pct,
+            "is_zt": is_zt,
+            "is_dt": is_dt,
+            "was_zha": was_zha,
+            "tape_state": tape_state,
+            "tape_tone": tape_tone,
+            "extra": extra,
+        })
+
+        # Generate instant live alerts for holdings & custom watchlist structural levels
+        if "實盤持倉" in info["roles"]:
+            if is_dt:
+                alerts.append({"prio": "P0", "code": code, "name": q["name"], "msg": f"持倉封死跌停 {cur:.2f}！掛賣排隊"})
+            elif oret <= -6.0 and is_live_new_day:
+                alerts.append({"prio": "P0", "code": code, "name": q["name"], "msg": f"持倉觸發 -6% 核按鈕（開 {oret:+.1f}%），立刻賣出！"})
+            elif live_time >= "14:44:00" and is_live_new_day and not is_zt:
+                alerts.append({"prio": "P0", "code": code, "name": q["name"], "msg": f"臨近尾盤未封漲停（現 {cur:.2f} < {zt_p:.2f}），14:50 無條件清倉！"})
+            elif was_zha and is_live_new_day:
+                alerts.append({"prio": "P1", "code": code, "name": q["name"], "msg": f"持倉盤中漲停炸開（現 {cur:.2f}），盯緊能否回封！"})
+
+        res_p = float(extra.get("res_price") or 0)
+        sup_p = float(extra.get("sup_price") or 0)
+        if res_p > 0 and cur >= res_p:
+            alerts.append({"prio": "P1", "code": code, "name": q["name"], "msg": f"觸及/突破壓力位 {res_p:.2f}（現價 {cur:.2f}，{ret:+.2f}%）— 留意放量突破或減倉預案"})
+        elif sup_p > 0 and cur <= sup_p:
+            alerts.append({"prio": "P1", "code": code, "name": q["name"], "msg": f"跌破支撐防守位 {sup_p:.2f}（現價 {cur:.2f}，{ret:+.2f}%）— 注意風控！"})
+
+    wire_kb = round(v52.WIRE_BYTES / 1024.0, 2)
+    return {
+        "live_date": live_date,
+        "live_time": live_time,
+        "is_live_new_day": is_live_new_day,
+        "wire_kb": wire_kb,
+        "indices": [idx_row("上證", sh_q), idx_row("深成", sz_q), idx_row("創指", cyb_q)],
+        "volume": {
+            "cur_amt": cur_mkt_amt,
+            "est_full_amt": est_full_amt,
+            "yest_amt": yest_amt,
+            "vol_chg_pct": vol_chg_pct,
+            "regime": "增量市" if vol_chg_pct >= 15 else ("縮量存量市" if vol_chg_pct <= -10 else "存量平量市"),
+        },
+        "water_temp": {
+            "score": temp_score,
+            "label": temp_label,
+            "tone": temp_tone,
+            "yest_zt_avg": yest_zt_avg,
+            "yest_zt_red_pct": yest_zt_red_pct,
+            "zt_prom": zt_prom,
+            "zt_zha_today": zt_zha_today,
+            "zt_nukes": zt_nukes,
+            "sample_cnt": len(zt_rets),
+        },
+        "focus": focus_rows,
+        "alerts": alerts,
+    }
+
+
+def fetch_minute_tape(code):
+    """Fetch real-time 1-minute intraday tape + VWAP curve (~4 KB) for any stock."""
+    radar.WIRE_TRACK["bytes"] = 0
+    v52.WIRE_BYTES = 0
+    c = str(code).strip()
+    ind_map = radar.load_stock_ind_map()
+    meta = ind_map.get(c, {})
+    sym = meta.get("sym") or (("sh" if c.startswith(("6", "9")) else "sz") + c)
+    qmap = v52.fetch_qt_batch([sym])
+    q = qmap.get(sym) or {}
+
+    url = f"https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={sym}"
+    d = radar.http_get_json(url, timeout=8, retries=2)
+    node = (d.get("data") or {}).get(sym) or {}
+    rows = ((node.get("data") or {}).get("data")) or []
+    pts = []
+    prev_v = 0.0
+    for r in rows:
+        parts = r.split()
+        if len(parts) < 4:
+            continue
+        t_raw, p, cum_v, cum_amt = parts[0], float(parts[1]), float(parts[2]), float(parts[3])
+        t_fmt = f"{t_raw[:2]}:{t_raw[2:]}" if len(t_raw) == 4 else t_raw
+        vwap = (cum_amt / (cum_v * 100.0)) if cum_v > 0 else p
+        bar_v = max(0.0, cum_v - prev_v)
+        prev_v = cum_v
+        pts.append({"time": t_fmt, "price": round(p, 2), "vwap": round(vwap, 3), "vol": bar_v})
+
+    pc = q.get("pc") or (pts[0]["price"] if pts else 0.0)
+    last_p = pts[-1]["price"] if pts else q.get("cur", 0.0)
+    last_vwap = pts[-1]["vwap"] if pts else last_p
+    above_vwap = last_p >= last_vwap * 0.999 if last_vwap > 0 else True
+
+    # Detect 一瞬流光 straight-line sneak spike
+    straight_line = False
+    open_p = pts[0]["price"] if pts else pc
+    for i in range(2, len(pts)):
+        if pts[i - 2]["price"] > 0 and open_p > 0:
+            if (pts[i]["price"] / pts[i - 2]["price"] - 1.0) * 100.0 >= 6.5 and (pts[i]["price"] / open_p - 1.0) * 100.0 >= 7.0:
+                straight_line = True
+                break
+
+    wire_kb = round((radar.WIRE_TRACK["bytes"] + v52.WIRE_BYTES) / 1024.0, 2)
+    return {
+        "code": c,
+        "name": q.get("name") or meta.get("name", c),
+        "ind": meta.get("ind", "未知"),
+        "date": q.get("date", ""),
+        "time": q.get("time", ""),
+        "pc": round(pc, 2),
+        "cur": round(last_p, 2),
+        "vwap": round(last_vwap, 2),
+        "zt_p": q.get("zt_p") or v52.r2(pc * 1.10),
+        "dt_p": q.get("dt_p") or v52.r2(pc * 0.90),
+        "above_vwap": above_vwap,
+        "straight_line": straight_line,
+        "seal_amt": q.get("seal_amt", 0.0),
+        "amt": q.get("amt", 0.0),
+        "turn": round(q.get("turn", 0.0), 1),
+        "points": pts,
+        "wire_kb": wire_kb,
+    }

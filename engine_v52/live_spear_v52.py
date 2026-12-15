@@ -161,6 +161,12 @@ def fetch_qt_batch(symbols, timeout=10, retries=3):
             pc = float(parts[4] or 0)
             op = float(parts[5] or 0)
             vol = float(parts[6] or 0)
+            outer_vol = float(parts[7] or 0)
+            inner_vol = float(parts[8] or 0)
+            bid1_p = float(parts[9] or 0)
+            bid1_v = float(parts[10] or 0)
+            ask1_p = float(parts[19] or 0)
+            ask1_v = float(parts[20] or 0)
             hi = float(parts[33] or 0)
             lo = float(parts[34] or 0)
             amt_wan = float(parts[37] or 0)
@@ -178,6 +184,14 @@ def fetch_qt_batch(symbols, timeout=10, retries=3):
                 "high": hi,
                 "low": lo,
                 "vol": vol,
+                "outer_vol": outer_vol,
+                "inner_vol": inner_vol,
+                "bid1_p": bid1_p,
+                "bid1_v": bid1_v,
+                "ask1_p": ask1_p,
+                "ask1_v": ask1_v,
+                "seal_amt": bid1_p * bid1_v * 100.0,
+                "dt_seal_amt": ask1_p * ask1_v * 100.0,
                 "amt": amt_wan * 10000.0,
                 "turn": turn,
                 "float_mcap": fmcap_yi * 1e8,

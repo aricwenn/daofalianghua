@@ -56,7 +56,8 @@
       <span class="tab-num">03</span> K線結構 &amp; 舊倉自選
     </button>
     <button class="tab-btn" data-tab="radar" onclick="switchTab('radar')">
-      <span class="tab-num">04</span> 盤中一鍵雷達
+      <span class="tab-num">04</span> 盤中實時監控
+      <span class="tab-badge hidden" id="badge-monitor-live">LIVE</span>
     </button>
     <button class="tab-btn" data-tab="ledger" onclick="switchTab('ledger')">
       <span class="tab-num">05</span> 實盤帳本 &amp; 量化體檢
@@ -314,33 +315,123 @@
       </div>
     </section>
 
-    <!-- ==================== TAB 4: INTRADAY RADAR ==================== -->
+    <!-- ==================== TAB 4: REAL-TIME INTRADAY MONITOR ==================== -->
     <section id="tab-radar" class="tab-panel">
       <div class="radar-toolbar card">
         <div>
-          <h3>盤中實時監控雷達（總量 × 昨漲停回饋 × 存量板塊此消彼長 × 持倉守護）</h3>
-          <span class="muted">嚴格不發盤中追漲停打板建議！按需手動刷新（每次 ~55 KB），默認不自動輪詢以節省手機熱點流量。</span>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <h3>盤中實時監控中心（實時水溫 × 焦點封單 × 1分鐘分時均價線 VWAP × 板塊此消彼長）</h3>
+            <span class="pill-tag" id="mon-status-pill">待機中</span>
+          </div>
+          <span class="muted">分層省流量架構：焦點與昨漲停心跳每次僅 ~6 KB（10秒一跳全天約 8 MB），板塊全掃每 60 秒 ~55 KB；嚴禁盲目盤中追板。</span>
         </div>
         <div class="radar-controls">
+          <select id="mon-interval" style="width:auto;" onchange="onMonitorIntervalChange()">
+            <option value="5">5 秒 / 跳</option>
+            <option value="10" selected>10 秒 / 跳 (推薦)</option>
+            <option value="15">15 秒 / 跳</option>
+            <option value="30">30 秒 / 跳</option>
+          </select>
           <label class="toggle-label">
-            <input type="checkbox" id="chk-auto-radar" onchange="toggleAutoRadar(this.checked)" />
-            每 60 秒自動刷新
+            <input type="checkbox" id="chk-sound-alert" checked />
+            警報提示音
           </label>
-          <button class="btn btn-primary" id="btn-run-radar" onclick="triggerLiveRadar()">立即掃描盤面 (~55 KB)</button>
+          <button class="btn btn-gold" id="btn-toggle-monitor" onclick="toggleLiveMonitor()">▶ 啟動實時監控</button>
+          <button class="btn btn-outline" id="btn-run-radar" onclick="triggerLiveRadar()">掃全市場板塊 (~55 KB)</button>
         </div>
       </div>
 
-      <div id="radar-empty" class="empty-state card">
-        <div class="empty-title">尚未拉取實時盤面</div>
-        <p class="muted">點擊右上角「立即掃描盤面」即可抓取最新總量、92 科比昨日漲停實時表現、板塊此消彼長與真龍頭透視。</p>
+      <!-- Real-time Alerts Banner -->
+      <div id="radar-alerts-box" class="card hidden"></div>
+
+      <!-- Top Live Water Temp KPIs + Live Intraday Water Temp Trend Chart -->
+      <div class="grid-2-1" id="monitor-top-grid">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3>實時盤面水溫儀表盤 <span class="muted" id="mon-tick-time">尚未啟動</span></h3>
+              <span class="muted">綜合 92 科比昨日漲停實時均幅、紅盤率、晉級連板、炸板與核按鈕動態計算</span>
+            </div>
+            <div class="temp-score-badge" id="mon-temp-badge">-- 分</div>
+          </div>
+          <div class="kpi-grid" id="mon-kpi-grid" style="margin-bottom:0;">
+            <div class="kpi-card"><div class="kpi-label">狀態</div><div class="kpi-val">--</div><div class="kpi-sub">點擊「▶ 啟動實時監控」立刻接入實時盤口</div></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3>今日盤中水溫動態曲線</h3>
+              <span class="muted">金線=昨漲停實時均幅% ｜ 青線=紅盤率%（看升溫或降溫）</span>
+            </div>
+            <span class="muted" id="mon-tick-cnt">0 跳</span>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="water-temp-canvas" height="175"></canvas>
+          </div>
+        </div>
       </div>
 
+      <!-- Focus Live Tape Table + On-Demand 1-Min Intraday VWAP Chart -->
+      <div class="monitor-split">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3>實時焦點盤口流（持倉 · v5.2 候選 · 高位梯隊 · 風險錨 · 舊倉自選）</h3>
+              <span class="muted">點擊任意一行，右側即時拉取該股【1 分鐘分時圖 + 黃色分時均價線 VWAP】(~4 KB)</span>
+            </div>
+            <button class="btn btn-outline btn-sm" onclick="triggerFastTick()">手動跳一次 (~6 KB)</button>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table" id="table-focus-tape">
+              <thead>
+                <tr>
+                  <th>代碼 / 名稱</th>
+                  <th>角色</th>
+                  <th>現價</th>
+                  <th>漲幅</th>
+                  <th>開盤幅</th>
+                  <th>成交額 / 換手</th>
+                  <th>外盤比</th>
+                  <th>實時盤口水溫 / 封單</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr><td colspan="8" class="muted">點擊上方「▶ 啟動實時監控」或「手動跳一次」載入實時盤口...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3 id="min-chart-title">1 分鐘分時 &amp; 均價線 (VWAP)</h3>
+              <span class="muted" id="min-chart-sub">點擊左側任意股票載入實時分時承接結構</span>
+            </div>
+            <button class="btn btn-outline btn-sm" id="btn-refresh-min" onclick="refreshCurrentMinute()">刷新分時</button>
+          </div>
+          <div class="kl-legend">
+            <span><i class="lg-line" style="background:#38bdf8"></i>實時價</span>
+            <span><i class="lg-line" style="background:#f5a623"></i>分時均價線 VWAP</span>
+            <span><i class="lg-line" style="background:rgba(139,155,184,0.6)"></i>昨收平盤線</span>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="minute-canvas" height="260"></canvas>
+          </div>
+          <div id="min-chart-badges" class="chip-row" style="margin-top:10px;margin-bottom:0;"></div>
+        </div>
+      </div>
+
+      <!-- Full Market Sector Seesaw & Dragons (Synced every 60s when live or on-click) -->
       <div id="radar-content" class="hidden">
-        <div class="kpi-grid" id="radar-kpi-grid"></div>
-        <div id="radar-alerts-box" class="card hidden"></div>
         <div class="grid-2">
           <div class="card">
-            <div class="card-head"><h3>【長・吸金行業 &amp; 最強概念】</h3></div>
+            <div class="card-head">
+              <h3>【長・吸金行業 &amp; 最強概念】</h3>
+              <span class="muted" id="radar-sector-ts">--</span>
+            </div>
             <div id="radar-up-boards"></div>
           </div>
           <div class="card">
